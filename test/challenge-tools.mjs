@@ -72,24 +72,24 @@ try {
   try { c = JSON.parse(r.text); } catch {}
   check("check_challenge: no challenge on example.com", !r.isError && c && c.challenge_present === false && c.needs_human === false, r.text.slice(0, 200));
 
-  const captchaPage = "data:text/html," + encodeURIComponent('<html><body><div class="g-recaptcha" data-sitekey="test"></div><p>Verify you are human</p></body></html>');
-  r = await me.call("navigate", { url: captchaPage });
-  check("navigate to fake captcha page", !r.isError, r.text);
+  const verifyPage = "data:text/html," + encodeURIComponent('<html><body><p>Verify you are human</p><label><input type="checkbox"> I am not a robot</label></body></html>');
+  r = await me.call("navigate", { url: verifyPage });
+  check("navigate to fake verification page", !r.isError, r.text);
   r = await me.call("check_challenge", {});
   try { c = JSON.parse(r.text); } catch {}
-  check("check_challenge: detects recaptcha", !r.isError && c && c.challenge_present === true && c.types.includes("recaptcha"), r.text.slice(0, 300));
+  check("check_challenge: detects human_check", !r.isError && c && c.challenge_present === true && c.types.includes("human_check"), r.text.slice(0, 300));
 
   r = await me.call("request_human_help", { reason: "test sign-in" });
   const hasImage = (r.raw.content || []).some((x) => x.type === "image");
   let hh = null;
   try { hh = JSON.parse((r.raw.content || []).find((x) => x.type === "text")?.text || "{}"); } catch {}
   check("request_human_help: returns screenshot + needs_human", !r.isError && hasImage && hh && hh.needs_human === true, r.text.slice(0, 200));
-  check("request_human_help: tells agent not to auto-solve", !!hh && /do not use a paid|must not auto-solve|do not auto-solve/i.test(hh.instruction || ""), hh?.instruction?.slice(0, 160));
+  check("request_human_help: says agent never answers the check itself", !!hh && /never answers a verification check/i.test(hh.instruction || ""), hh?.instruction?.slice(0, 160));
 
   r = await me.call("wait_for_challenge_solved", { timeout_seconds: 5 }, 30000);
   let w = null;
   try { w = JSON.parse(r.text); } catch {}
-  check("wait_for_challenge_solved: still blocked while captcha present", !r.isError && w && w.solved === false, r.text.slice(0, 200));
+  check("wait_for_challenge_solved: still blocked while check present", !r.isError && w && w.solved === false, r.text.slice(0, 200));
 
   const otpPage = "data:text/html," + encodeURIComponent('<html><body><p>Enter the verification code</p><input autocomplete="one-time-code"></body></html>');
   r = await me.call("navigate", { url: otpPage });
