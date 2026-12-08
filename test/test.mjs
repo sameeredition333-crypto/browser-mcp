@@ -92,7 +92,7 @@ async function run() {
   });
   const tools = await rpc("tools/list");
   const names = (tools.tools || []).map((t) => t.name);
-  check("tools/list returns 26 tools", names.length === 26, names.join(", "));
+  check("tools/list returns 30 tools", names.length === 30, names.join(", "));
   for (const want of ["navigate", "click", "type", "scroll", "login", "select", "screenshot", "snapshot", "get_text", "wait", "press_key", "hover", "get_url", "new_page", "close", "start_recording", "stop_recording", "list_elements", "web_search", "session_status", "clear_session", "get_login_otp", "keep_alive", "stay", "user_sessions", "wipe_user"]) {
     check(`tool present: ${want}`, names.includes(want));
   }
