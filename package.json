@@ -11,7 +11,8 @@
     "test": "node test/test.mjs",
     "test:az": "node test/az-extra.mjs",
     "test:new": "node test/new-tools.mjs",
-    "test:all": "npm test && npm run test:az && npm run test:new"
+    "test:challenge": "node test/challenge-tools.mjs",
+    "test:all": "npm test && npm run test:az && npm run test:new && npm run test:challenge"
   },
   "keywords": [],
   "author": "",
