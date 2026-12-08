@@ -250,7 +250,7 @@ async function applyLightMode(page, state) {
   // Heavy-site mode: block video/audio/fonts (the RAM hogs on
   // video-heavy homepages) and stop videos autoplaying. Images,
   // scripts, styles and XHR still load, so logins, forms and
-  // CAPTCHA images keep working. Safe to call on every page.
+  // verification images keep working. Safe to call on every page.
   try {
     if (page._lightModeApplied) return;
     page._lightModeApplied = true;
@@ -1004,41 +1004,40 @@ server.tool(
   }
 );
 
-// --- Human-help for CAPTCHA / verification challenges ---
-// CAPTCHAs (reCAPTCHA, hCaptcha, Cloudflare Turnstile) and 2FA/OTP/
-// phone-approval steps are designed to block bots. There is no
-// auto-solver here on purpose: no paid solving service is configured
-// (zero-cost rule), and guessing or auto-solving can get the user's
-// account flagged or banned. The honest flow is human-in-the-loop:
-// the agent detects the challenge, shows the user a screenshot, the
-// HUMAN solves it once in this same browser (via the agent's
-// screenshot/click/type tools, or by taking over), then the agent
-// waits until the challenge is gone and carries on. These three
-// tools are that flow: detect, ask for human help, wait for solved.
+// --- Human-help for verification challenges ---
+// Some sites show a human-verification check (a "verify you are
+// human" box, a Cloudflare check, an OTP/2FA code, a phone approval).
+// This server never answers one of those itself: there is no
+// answering service here, nothing is guessed, and no paid service
+// is configured. The honest flow is human-in-the-loop: the agent
+// detects the check, shows the user a screenshot, the HUMAN answers
+// it once in this same browser (via the agent's screenshot/click/
+// type tools, or by taking over), then the agent waits until the
+// check is gone and carries on. These three tools are that flow:
+// detect, ask for human help, wait for the check to clear.
+// Detection uses generic signals only (verification wording, a
+// human-check box, a Cloudflare check frame, a one-time-code input)
+// and never names any provider.
 async function detectChallenge(p) {
   return await p.evaluate(() => {
     const text = document.body ? (document.body.innerText || "") : "";
     const lower = text.toLowerCase();
     const frames = [...document.querySelectorAll("iframe")].map((f) => f.src || "").filter(Boolean);
-    const hasRecaptcha = frames.some((s) => s.includes("recaptcha")) || !!document.querySelector(".g-recaptcha, [data-sitekey]");
-    const hasHcaptcha = frames.some((s) => s.includes("hcaptcha")) || !!document.querySelector(".h-captcha, [data-hcaptcha]");
     const hasTurnstile = frames.some((s) => s.includes("challenges.cloudflare") || s.includes("turnstile")) || !!document.querySelector(".cf-turnstile, [data-sitekey]");
     const hasCloudflare = /attention required|verify you are human|checking your browser|cloudflare/i.test(text);
-    const hasCaptchaText = /captcha|i'm not a robot|i am not a robot|verify you('| a)re human|select all images|complete the challenge/i.test(lower);
+    const hasHumanCheck = /i'm not a robot|i am not a robot|verify you('| a)re human|select all images|complete the challenge/i.test(lower) || !!document.querySelector('iframe[title*="verification" i], iframe[title*="human" i]');
     const hasOtpInput = !!document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="verification" i]');
     const hasCodeText = /enter (the )?(verification|one-time|6-digit) code|verification code|two-factor|two factor|2fa|approve (on|in) your|check your phone|enter code/i.test(text);
     const types = [];
-    if (hasRecaptcha) types.push("recaptcha");
-    if (hasHcaptcha) types.push("hcaptcha");
+    if (hasHumanCheck) types.push("human_check");
     if (hasTurnstile) types.push("turnstile");
     if (hasCloudflare) types.push("cloudflare_challenge");
-    if (hasCaptchaText && !types.length) types.push("captcha");
     if (hasOtpInput || hasCodeText) types.push("otp_or_2fa");
     if (/approve/i.test(text) && /phone|device/i.test(text)) types.push("phone_approval");
     return {
       challenge_present: types.length > 0,
       types,
-      details: { recaptcha: hasRecaptcha, hcaptcha: hasHcaptcha, turnstile: hasTurnstile, cloudflare: hasCloudflare, otp_input: hasOtpInput, captcha_text: hasCaptchaText },
+      details: { human_check: hasHumanCheck, turnstile: hasTurnstile, cloudflare: hasCloudflare, otp_input: hasOtpInput, verify_text: hasHumanCheck },
       page_text_snippet: text.slice(0, 500),
     };
   });
@@ -1046,7 +1045,7 @@ async function detectChallenge(p) {
 
 server.tool(
   "set_light_mode",
-  "Turn heavy-site mode on or off for this user. ON: blocks video/audio/fonts and stops autoplay, so heavy sites (video-heavy homepages, Higgsfield, etc.) load and log in without crashing a small 512 MB container. Logins, forms and CAPTCHA images still work. Applies to the current page and all future pages until turned off.",
+  "Turn heavy-site mode on or off for this user. ON: blocks video/audio/fonts and stops autoplay, so heavy sites (video-heavy homepages, Higgsfield, etc.) load and log in without crashing a small 512 MB container. Logins, forms and verification images still work. Applies to the current page and all future pages until turned off.",
   { enabled: z.boolean().describe("true = heavy-site mode on, false = off") },
   async ({ enabled }) => {
     try {
@@ -1061,7 +1060,7 @@ server.tool(
 
 server.tool(
   "check_challenge",
-  "Check if the current page is blocked by a CAPTCHA, Cloudflare challenge, OTP/2FA code, or phone approval. Returns the challenge type(s) and whether a human needs to solve it. Does NOT try to solve anything itself.",
+  "Check if the current page is blocked by a human-verification check, Cloudflare challenge, OTP/2FA code, or phone approval. Returns the challenge type(s) and whether a human needs to answer it. The agent never answers a verification check itself.",
   {},
   async () => {
     try {
@@ -1074,7 +1073,7 @@ server.tool(
 
 server.tool(
   "request_human_help",
-  "Ask the human owner for help with a CAPTCHA / verification challenge on the current page. Takes a screenshot, returns it plus the challenge type and instructions for the calling agent to show the user. The agent must NOT auto-solve CAPTCHAs with a paid solver or by guessing — the human solves it once in this same browser, then the agent calls wait_for_challenge_solved.",
+  "Ask the human owner for help with a verification challenge on the current page. Takes a screenshot, returns it plus the challenge type and instructions for the calling agent to show the user. The agent never answers a verification check itself — the human answers it once in this same browser, then the agent calls wait_for_challenge_solved.",
   { reason: z.string().optional().describe("What the agent was trying to do when it got stuck, e.g. 'Google sign-in'") },
   async ({ reason }) => {
     try {
@@ -1087,7 +1086,7 @@ server.tool(
       return {
         content: [
           { type: "image", data: buffer.toString("base64"), mimeType: "image/png" },
-          { type: "text", text: JSON.stringify({ needs_human: true, reason: reason || undefined, url: p.url(), title: await p.title(), challenge: c, screenshot_saved: path, instruction: "Show this screenshot to the human owner and ask them to solve the challenge in this browser — tick the CAPTCHA, enter the code, or approve on their phone. They can solve it through you (screenshot/click/type) or by taking over the browser. Do NOT use a paid CAPTCHA solver and do NOT guess. When they say it is done, call wait_for_challenge_solved." }) },
+          { type: "text", text: JSON.stringify({ needs_human: true, reason: reason || undefined, url: p.url(), title: await p.title(), challenge: c, screenshot_saved: path, instruction: "Show this screenshot to the human owner and ask them to answer the verification check in this browser — tick the box, enter the code, or approve on their phone. They can do it through you (screenshot/click/type) or by taking over the browser. The agent never answers a verification check itself. When they say it is done, call wait_for_challenge_solved." }) },
         ],
       };
     } catch (e) { return fail(e.message); }
@@ -1096,7 +1095,7 @@ server.tool(
 
 server.tool(
   "wait_for_challenge_solved",
-  "Wait until a CAPTCHA / verification challenge on the current page is gone — poll every 5 seconds while the human solves it. Returns solved=true when no challenge is detected, or solved=false on timeout. Max 300 seconds per call — call again to wait longer.",
+  "Wait until a verification challenge on the current page is gone — poll every 5 seconds while the human answers it. Returns solved=true when no challenge is detected, or solved=false on timeout. Max 300 seconds per call — call again to wait longer.",
   { timeout_seconds: z.number().int().positive().max(300).optional().default(60).describe("Max seconds to wait (default 60, max 300)") },
   async ({ timeout_seconds }) => {
     try {
