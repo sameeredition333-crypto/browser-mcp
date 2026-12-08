@@ -1,0 +1,15 @@
+# Render free web service for the Browser MCP.
+# In Render: New > Web Service > point it at this repo/folder, it picks up
+# this file. Free plan: 512 MB RAM, sleeps after 15 min idle (first call
+# after sleep is slow while Chromium starts — about 20-30s).
+# Set BROWSER_MCP_KEY in Render's Environment tab to a long random key.
+services:
+  - type: web
+    name: browser-mcp
+    env: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BROWSER_MCP_KEY
+        sync: false
