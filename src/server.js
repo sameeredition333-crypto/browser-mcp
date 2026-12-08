@@ -25,6 +25,7 @@ import net from "node:net";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile, rm, stat, readdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -228,7 +229,13 @@ async function makeContext(state) {
     ignoreHTTPSErrors: Boolean(proxy),
     args: ["--no-sandbox", "--disable-dev-shm-usage"],
   };
-  if (process.env.CHROME_PATH) launchOpts.executablePath = process.env.CHROME_PATH;
+  // Only use CHROME_PATH if that executable actually exists. On
+  // SnapDeploy the deployer set it to a Chromium revision path that
+  // does not exist in the container, which broke every browser launch
+  // even though Playwright's bundled Chromium was present. Fall back
+  // to Playwright's default lookup in that case.
+  const chromePath = process.env.CHROME_PATH;
+  if (chromePath && existsSync(chromePath)) launchOpts.executablePath = chromePath;
   // Persistent context: cookies / localStorage / logins are written to
   // this user's profile dir and survive server restarts, so a login can
   // last for days. Each user has their own profile dir (see above).
