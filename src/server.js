@@ -41,8 +41,8 @@ const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || join(process.cwd(), "screen
 const PROFILE_DIR = process.env.PROFILE_DIR || join(process.cwd(), "browser-profile");
 const RECORDING_DIR = process.env.RECORDING_DIR || join(process.cwd(), "recordings");
 // Total tools registered in createMcpServer() — keep in sync with the
-// tools below (15 original + 11 new = 26).
-const TOTAL_TOOLS = 26;
+// tools below (15 original + 11 new + 3 challenge/human-help + 1 light mode = 30).
+const TOTAL_TOOLS = 30;
 
 // Egress proxy: this VM reaches the internet through hatch-egress-proxy
 // (HTTPS_PROXY / HTTP_PROXY env). Chromium does not read those vars itself,
@@ -210,6 +210,7 @@ function userState(userId) {
       startedAt: Date.now(),
       lastActivity: Date.now(),
       profileDir: join(PROFILE_DIR, id),
+      lightMode: false, // heavy-site mode: block video/audio/fonts, see below
     });
   }
   return users.get(id);
@@ -227,7 +228,10 @@ async function makeContext(state) {
     // Behind the sandbox egress proxy, TLS is MITM'd with the proxy's
     // own CA (not trusted in a fresh browser profile). Only then.
     ignoreHTTPSErrors: Boolean(proxy),
-    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    // Heavy sites (video-heavy homepages like Higgsfield) crash a
+    // 512 MB container by autoplaying videos and loading fonts.
+    // These flags cut memory use without breaking logins/forms.
+    args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--mute-audio", "--disable-extensions", "--disable-background-networking", "--disable-sync"],
   };
   // Only use CHROME_PATH if that executable actually exists. On
   // SnapDeploy the deployer set it to a Chromium revision path that
@@ -242,12 +246,38 @@ async function makeContext(state) {
   return chromium.launchPersistentContext(state.profileDir, launchOpts);
 }
 
+async function applyLightMode(page, state) {
+  // Heavy-site mode: block video/audio/fonts (the RAM hogs on
+  // video-heavy homepages) and stop videos autoplaying. Images,
+  // scripts, styles and XHR still load, so logins, forms and
+  // CAPTCHA images keep working. Safe to call on every page.
+  try {
+    if (page._lightModeApplied) return;
+    page._lightModeApplied = true;
+    await page.route("**/*", (route) => {
+      const t = route.request().resourceType();
+      if (t === "media" || t === "font") return route.abort();
+      return route.continue();
+    });
+    await page.addInitScript(() => {
+      try {
+        Object.defineProperty(HTMLMediaElement.prototype, "autoplay", { get: () => false, set: () => {} });
+        document.addEventListener("play", (e) => { try { e.target.pause(); } catch {} }, true);
+      } catch {}
+    });
+  } catch {}
+}
+
 async function getPage() {
   const state = userState(getUserId());
   touch(state);
-  if (state.page && !state.page.isClosed()) return state.page;
+  if (state.page && !state.page.isClosed()) {
+    if (state.lightMode) await applyLightMode(state.page, state);
+    return state.page;
+  }
   if (!state.context) state.context = await makeContext(state);
   state.page = await state.context.newPage();
+  if (state.lightMode) await applyLightMode(state.page, state);
   return state.page;
 }
 
@@ -364,17 +394,36 @@ function fail(message) {
 // second client. Browser state (browser/context/page) stays module-level
 // and is shared across sessions.
 function createMcpServer() {
-  const server = new McpServer({ name: "browser-mcp", version: "1.1.0" });
+  const server = new McpServer({ name: "browser-mcp", version: "1.3.0" });
 
 server.tool(
   "navigate",
-  "Go to a URL in the browser, like a human typing it in the address bar.",
-  { url: z.string().url().describe("Full URL to open, e.g. https://example.com") },
-  async ({ url }) => {
+  "Go to a URL in the browser, like a human typing it in the address bar. Pass light=true for heavy/video-heavy sites: it blocks video/audio/fonts so the page does not crash a small container. If the page crashes, it retries once on a fresh page.",
+  {
+    url: z.string().url().describe("Full URL to open, e.g. https://example.com"),
+    light: z.boolean().optional().describe("Heavy-site mode: block video/audio/fonts (default false)"),
+  },
+  async ({ url, light }) => {
     try {
+      const state = userState(getUserId());
+      if (light) { state.lightMode = true; }
       const p = await getPage();
-      await p.goto(url, { waitUntil: "commit", timeout: 60000 });
-      return ok(JSON.stringify({ url: p.url(), title: await p.title() }));
+      try {
+        await p.goto(url, { waitUntil: "commit", timeout: 60000 });
+      } catch (e) {
+        // Heavy page crashed on load — open a fresh page (light mode
+        // on, so the videos do not crash it again) and retry once.
+        if (/crashed/i.test(e.message)) {
+          try { if (!state.page.isClosed()) await state.page.close(); } catch {}
+          state.page = null;
+          if (!state.lightMode) state.lightMode = true;
+          const p2 = await getPage();
+          await p2.goto(url, { waitUntil: "commit", timeout: 60000 });
+          return ok(JSON.stringify({ url: p2.url(), title: await p2.title(), retried_after_crash: true, light: state.lightMode }));
+        }
+        throw e;
+      }
+      return ok(JSON.stringify({ url: p.url(), title: await p.title(), light: state.lightMode }));
     } catch (e) { return fail(e.message); }
   }
 );
@@ -428,7 +477,7 @@ server.tool(
 
 server.tool(
   "login",
-  "Log in to a website: go to the URL, fill username and password, submit. Passwords are never logged or returned.",
+  "Log in to a website: go to the URL, fill username and password, submit. Passwords are never logged or returned. Pass light=true for heavy/video-heavy sites. If the page crashes, it retries once on a fresh page.",
   {
     url: z.string().url(),
     username_selector: z.string(),
@@ -436,9 +485,10 @@ server.tool(
     username: z.string(),
     password: z.string(),
     submit_selector: z.string().optional().describe("Button to click to submit; if omitted, presses Enter in the password field"),
+    light: z.boolean().optional().describe("Heavy-site mode: block video/audio/fonts (default false)"),
   },
-  async ({ url, username_selector, password_selector, username, password, submit_selector }) => {
-    try {
+  async ({ url, username_selector, password_selector, username, password, submit_selector, light }) => {
+    const attempt = async () => {
       const p = await getPage();
       await p.goto(url, { waitUntil: "commit", timeout: 60000 });
       await p.fill(username_selector, username, { timeout: 15000 });
@@ -446,7 +496,23 @@ server.tool(
       if (submit_selector) await p.click(submit_selector, { timeout: 15000 });
       else await p.keyboard.press("Enter");
       await p.waitForTimeout(1500);
-      return ok(JSON.stringify({ logged_in_attempt: true, url: p.url(), title: await p.title() }));
+      return { logged_in_attempt: true, url: p.url(), title: await p.title() };
+    };
+    try {
+      const state = userState(getUserId());
+      if (light) state.lightMode = true;
+      try {
+        return ok(JSON.stringify(await attempt()));
+      } catch (e) {
+        if (/crashed/i.test(e.message)) {
+          try { if (!state.page.isClosed()) await state.page.close(); } catch {}
+          state.page = null;
+          state.lightMode = true;
+          const r = await attempt();
+          return ok(JSON.stringify({ ...r, retried_after_crash: true }));
+        }
+        throw e;
+      }
     } catch (e) { return fail(redact(e.message)); }
   }
 );
@@ -528,6 +594,9 @@ server.tool(
   async ({ selector }) => {
     try {
       const p = await getPage();
+      // Heavy pages return from navigate() at commit, before the DOM
+      // is populated — wait for it, or get_text times out on body.
+      try { await p.waitForLoadState("domcontentloaded", { timeout: 15000 }); } catch {}
       const text = selector
         ? await p.locator(resolveSelector(selector)).innerText({ timeout: 15000 })
         : await p.locator("body").innerText({ timeout: 15000 });
@@ -600,6 +669,7 @@ server.tool(
       const state = userState(getUserId());
       if (!state.context) await getPage();
       state.page = await state.context.newPage();
+      if (state.lightMode) await applyLightMode(state.page, state);
       touch(state);
       if (url) await state.page.goto(url, { waitUntil: "commit", timeout: 60000 });
       return ok(JSON.stringify({ url: state.page.url() }));
@@ -930,6 +1000,115 @@ server.tool(
       await rm(join(PROFILE_DIR, id), { recursive: true, force: true });
       users.delete(id);
       return ok(JSON.stringify({ wiped: true, user_id: id }));
+    } catch (e) { return fail(e.message); }
+  }
+);
+
+// --- Human-help for CAPTCHA / verification challenges ---
+// CAPTCHAs (reCAPTCHA, hCaptcha, Cloudflare Turnstile) and 2FA/OTP/
+// phone-approval steps are designed to block bots. There is no
+// auto-solver here on purpose: no paid solving service is configured
+// (zero-cost rule), and guessing or auto-solving can get the user's
+// account flagged or banned. The honest flow is human-in-the-loop:
+// the agent detects the challenge, shows the user a screenshot, the
+// HUMAN solves it once in this same browser (via the agent's
+// screenshot/click/type tools, or by taking over), then the agent
+// waits until the challenge is gone and carries on. These three
+// tools are that flow: detect, ask for human help, wait for solved.
+async function detectChallenge(p) {
+  return await p.evaluate(() => {
+    const text = document.body ? (document.body.innerText || "") : "";
+    const lower = text.toLowerCase();
+    const frames = [...document.querySelectorAll("iframe")].map((f) => f.src || "").filter(Boolean);
+    const hasRecaptcha = frames.some((s) => s.includes("recaptcha")) || !!document.querySelector(".g-recaptcha, [data-sitekey]");
+    const hasHcaptcha = frames.some((s) => s.includes("hcaptcha")) || !!document.querySelector(".h-captcha, [data-hcaptcha]");
+    const hasTurnstile = frames.some((s) => s.includes("challenges.cloudflare") || s.includes("turnstile")) || !!document.querySelector(".cf-turnstile, [data-sitekey]");
+    const hasCloudflare = /attention required|verify you are human|checking your browser|cloudflare/i.test(text);
+    const hasCaptchaText = /captcha|i'm not a robot|i am not a robot|verify you('| a)re human|select all images|complete the challenge/i.test(lower);
+    const hasOtpInput = !!document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="verification" i]');
+    const hasCodeText = /enter (the )?(verification|one-time|6-digit) code|verification code|two-factor|two factor|2fa|approve (on|in) your|check your phone|enter code/i.test(text);
+    const types = [];
+    if (hasRecaptcha) types.push("recaptcha");
+    if (hasHcaptcha) types.push("hcaptcha");
+    if (hasTurnstile) types.push("turnstile");
+    if (hasCloudflare) types.push("cloudflare_challenge");
+    if (hasCaptchaText && !types.length) types.push("captcha");
+    if (hasOtpInput || hasCodeText) types.push("otp_or_2fa");
+    if (/approve/i.test(text) && /phone|device/i.test(text)) types.push("phone_approval");
+    return {
+      challenge_present: types.length > 0,
+      types,
+      details: { recaptcha: hasRecaptcha, hcaptcha: hasHcaptcha, turnstile: hasTurnstile, cloudflare: hasCloudflare, otp_input: hasOtpInput, captcha_text: hasCaptchaText },
+      page_text_snippet: text.slice(0, 500),
+    };
+  });
+}
+
+server.tool(
+  "set_light_mode",
+  "Turn heavy-site mode on or off for this user. ON: blocks video/audio/fonts and stops autoplay, so heavy sites (video-heavy homepages, Higgsfield, etc.) load and log in without crashing a small 512 MB container. Logins, forms and CAPTCHA images still work. Applies to the current page and all future pages until turned off.",
+  { enabled: z.boolean().describe("true = heavy-site mode on, false = off") },
+  async ({ enabled }) => {
+    try {
+      const state = userState(getUserId());
+      state.lightMode = !!enabled;
+      const p = await getPage();
+      if (enabled) await applyLightMode(p, state);
+      return ok(JSON.stringify({ light_mode: state.lightMode, url: p.url() }));
+    } catch (e) { return fail(e.message); }
+  }
+);
+
+server.tool(
+  "check_challenge",
+  "Check if the current page is blocked by a CAPTCHA, Cloudflare challenge, OTP/2FA code, or phone approval. Returns the challenge type(s) and whether a human needs to solve it. Does NOT try to solve anything itself.",
+  {},
+  async () => {
+    try {
+      const p = await getPage();
+      const c = await detectChallenge(p);
+      return ok(JSON.stringify({ url: p.url(), title: await p.title(), ...c, needs_human: c.challenge_present, hint: c.challenge_present ? "A human must solve this in this browser. Call request_human_help to get a screenshot and instructions, then wait_for_challenge_solved." : "No challenge detected — carry on with navigate/click/type." }));
+    } catch (e) { return fail(e.message); }
+  }
+);
+
+server.tool(
+  "request_human_help",
+  "Ask the human owner for help with a CAPTCHA / verification challenge on the current page. Takes a screenshot, returns it plus the challenge type and instructions for the calling agent to show the user. The agent must NOT auto-solve CAPTCHAs with a paid solver or by guessing — the human solves it once in this same browser, then the agent calls wait_for_challenge_solved.",
+  { reason: z.string().optional().describe("What the agent was trying to do when it got stuck, e.g. 'Google sign-in'") },
+  async ({ reason }) => {
+    try {
+      const p = await getPage();
+      const c = await detectChallenge(p);
+      await mkdir(SCREENSHOT_DIR, { recursive: true });
+      const name = `challenge-${Date.now()}.png`;
+      const path = join(SCREENSHOT_DIR, name);
+      const buffer = await p.screenshot({ path, timeout: 60000 });
+      return {
+        content: [
+          { type: "image", data: buffer.toString("base64"), mimeType: "image/png" },
+          { type: "text", text: JSON.stringify({ needs_human: true, reason: reason || undefined, url: p.url(), title: await p.title(), challenge: c, screenshot_saved: path, instruction: "Show this screenshot to the human owner and ask them to solve the challenge in this browser — tick the CAPTCHA, enter the code, or approve on their phone. They can solve it through you (screenshot/click/type) or by taking over the browser. Do NOT use a paid CAPTCHA solver and do NOT guess. When they say it is done, call wait_for_challenge_solved." }) },
+        ],
+      };
+    } catch (e) { return fail(e.message); }
+  }
+);
+
+server.tool(
+  "wait_for_challenge_solved",
+  "Wait until a CAPTCHA / verification challenge on the current page is gone — poll every 5 seconds while the human solves it. Returns solved=true when no challenge is detected, or solved=false on timeout. Max 300 seconds per call — call again to wait longer.",
+  { timeout_seconds: z.number().int().positive().max(300).optional().default(60).describe("Max seconds to wait (default 60, max 300)") },
+  async ({ timeout_seconds }) => {
+    try {
+      const p = await getPage();
+      const timeout = (timeout_seconds || 60) * 1000;
+      const start = Date.now();
+      let last = await detectChallenge(p);
+      while (last.challenge_present && Date.now() - start < timeout) {
+        await p.waitForTimeout(5000);
+        try { last = await detectChallenge(p); } catch { break; }
+      }
+      return ok(JSON.stringify({ solved: !last.challenge_present, waited_seconds: Math.round((Date.now() - start) / 1000), url: p.url(), challenge_present: last.challenge_present, types: last.types }));
     } catch (e) { return fail(e.message); }
   }
 );
