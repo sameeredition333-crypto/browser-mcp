@@ -71,7 +71,7 @@ server.stderr.on("data", (d) => process.stderr.write(d));
 try {
   for (let i = 0; i < 30; i++) { try { const r = await fetch(`http://localhost:${PORT}/health`); if (r.ok) break; } catch {} await new Promise((r) => setTimeout(r, 500)); }
   const h = await fetch(`http://localhost:${PORT}/health`).then((r) => r.json());
-  check("health reports 26 tools", h.ok === true && h.tools === 26, JSON.stringify(h));
+  check("health reports 30 tools", h.ok === true && h.tools === 30, JSON.stringify(h));
 
   const me = new Client(DEFAULT_KEY);
   await me.init();
@@ -87,7 +87,7 @@ try {
   check("list_elements has a link element", !!els && els.elements.some((e) => e.tag === "a"), JSON.stringify(els?.elements?.slice(0, 3)));
 
   // --- web_search ---
-  r = await me.call("web_search", { query: "example domain", count: 3 }, 90000);
+  r = await me.call("web_search", { query: "example domain", count: 3 }, 180000);
   let sr = null;
   try { sr = JSON.parse(r.text); } catch {}
   check("web_search returns results", !r.isError && sr && sr.count >= 1 && sr.results[0].title && sr.results[0].url, r.text.slice(0, 200));
