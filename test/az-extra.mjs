@@ -36,7 +36,7 @@ server.stderr.on("data", (d) => process.stderr.write(d));
 try {
   for (let i = 0; i < 30; i++) { try { const r = await fetch(`http://localhost:${PORT}/health`); if (r.ok) break; } catch {} await new Promise((r) => setTimeout(r, 500)); }
   const h = await fetch(`http://localhost:${PORT}/health`).then((r) => r.json());
-  check("health endpoint", h.ok === true && h.tools === 26, JSON.stringify(h));
+  check("health endpoint", h.ok === true && h.tools === 30, JSON.stringify(h));
   await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "az-test", version: "1" } });
   check("initialize", true);
 
