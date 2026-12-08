@@ -61,9 +61,9 @@ environment only.
 | `hover` | Hover over an element (`{selector}`) |
 | `get_url` | Current URL + title |
 | `new_page` | Open a fresh tab and make it current (`{url?}`) |
-| `set_light_mode` | Heavy-site mode on/off (`{enabled}`) — blocks video/audio/fonts so heavy sites load without crashing a small container; logins, forms and CAPTCHA images still work |
-| `check_challenge` | Detect CAPTCHA / Cloudflare / OTP / 2FA / phone-approval on the current page (`{}`) — returns type(s) and whether a human is needed |
-| `request_human_help` | Ask the human owner to solve a challenge: screenshot + instructions (`{reason?}`) — the agent must NOT auto-solve CAPTCHAs |
+| `set_light_mode` | Heavy-site mode on/off (`{enabled}`) — blocks video/audio/fonts so heavy sites load without crashing a small container; logins, forms and verification images still work |
+| `check_challenge` | Detect a human-verification check / Cloudflare / OTP / 2FA / phone-approval on the current page (`{}`) — returns type(s) and whether a human is needed |
+| `request_human_help` | Ask the human owner to answer a challenge: screenshot + instructions (`{reason?}`) — the agent never answers a verification check itself |
 | `wait_for_challenge_solved` | Wait until a challenge is gone, polling every 5s (`{timeout_seconds?}` — default 60, max 300) |
 | `start_recording` | Start screen-recording the current page as video |
 | `stop_recording` | Stop the recording and save it as an MP4 (`{path, bytes, frames, seconds}`) |
@@ -122,23 +122,23 @@ started. Two modes:
 It never invents a code: if no matching email exists it fails with
 "no OTP email found". It never touches anyone else's mail.
 
-## CAPTCHA and other verification — human solves it, agent waits
+## Verification checks — a human answers, the agent waits
 
-CAPTCHAs (reCAPTCHA, hCaptcha, Cloudflare Turnstile), OTP/2FA codes
-and phone approvals are designed to block bots. There is **no
-auto-solver** in this server on purpose: no paid solving service is
-configured (zero-cost rule), and guessing or auto-solving can get the
-user's account flagged or banned. The flow is human-in-the-loop:
+Human-verification checks (a "verify you are human" box, a
+Cloudflare check), OTP/2FA codes and phone approvals are designed
+to block bots. This server never answers one itself: there is no
+answering service here, nothing is guessed, and no paid service is
+configured (zero-cost rule). The flow is human-in-the-loop:
 
 1. `check_challenge` — detects the challenge type on the page.
 2. `request_human_help` — takes a screenshot and returns it with
    instructions for the calling agent to show the human owner.
-3. The **human** solves it once in this same browser — ticking the
-   CAPTCHA, entering the code, or approving on their phone — through
+3. The **human** answers it once in this same browser — ticking the
+   box, entering the code, or approving on their phone — through
    the agent's `screenshot` / `click` / `type` tools, or by taking
    over the browser.
 4. `wait_for_challenge_solved` — polls every 5 seconds until the
-   challenge is gone (default 60s, max 300s per call), then the
+   check is gone (default 60s, max 300s per call), then the
    agent carries on.
 
 ## Heavy sites — light mode
@@ -149,7 +149,7 @@ fixes that:
 
 - `set_light_mode {enabled: true}` — blocks video/audio/fonts and
   stops autoplay for this user, on the current page and all future
-  pages until turned off. Logins, forms and CAPTCHA images still work.
+  pages until turned off. Logins, forms and verification images still work.
 - `navigate` / `login` also take `light: true` for one heavy page.
 - If a page still crashes, `navigate` / `login` retry once on a fresh
   page with light mode on.
@@ -298,7 +298,7 @@ MCP_URL=http://localhost:3000/api/mcp BROWSER_MCP_KEY=<key> SELF_START=0 node te
 - **Web search is best-effort behind this proxy.** Search engines
   rate-limit / bot-check the shared egress IP: DuckDuckGo often
   answers with an "anomaly" interstitial, Brave 429s, Ecosia 403s,
-  Mojeek shows a captcha. `web_search` tries Bing first, then
+  Mojeek shows a human-verification page. `web_search` tries Bing first, then
   DuckDuckGo Lite, then DuckDuckGo HTML, up to 3 attempts each, with
   a desktop user-agent — it passed in the test suite, but on a bad
   day it can still return zero results. On a normal host it is far
@@ -306,7 +306,7 @@ MCP_URL=http://localhost:3000/api/mcp BROWSER_MCP_KEY=<key> SELF_START=0 node te
 - **Screen recording needs ffmpeg** on PATH (present in this VM and
   in the Playwright Docker image). It captures the page at 4 fps and
   encodes to MP4 on stop.
-- **No built-in CAPTCHA solving, no proxy rotation, no stealth.**
+- **No verification answering, no proxy rotation, no stealth.**
   Sites that block automation will still block this. Logins are done
   with credentials the caller supplies per call — the server stores
   nothing except the browser profile cookies the user creates by
