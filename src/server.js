@@ -595,11 +595,21 @@ server.tool(
     try {
       const p = await getPage();
       // Heavy pages return from navigate() at commit, before the DOM
-      // is populated — wait for it, or get_text times out on body.
+      // is populated — wait for it first.
       try { await p.waitForLoadState("domcontentloaded", { timeout: 15000 }); } catch {}
-      const text = selector
-        ? await p.locator(resolveSelector(selector)).innerText({ timeout: 15000 })
-        : await p.locator("body").innerText({ timeout: 15000 });
+      // locator.innerText() times out on heavy pages whose main thread
+      // is busy or whose DOM keeps changing (Higgsfield's ticking
+      // countdown): read via evaluate instead — it returned the full
+      // page text live where innerText timed out.
+      let text;
+      if (selector && /^(text=|xpath=)/.test(selector)) {
+        text = await p.locator(resolveSelector(selector)).innerText({ timeout: 15000 });
+      } else {
+        text = await p.evaluate((sel) => {
+          const el = sel ? document.querySelector(sel) : document.body;
+          return el ? (el.innerText || "") : "";
+        }, selector || null);
+      }
       return ok(text.slice(0, 20000));
     } catch (e) { return fail(e.message); }
   }
