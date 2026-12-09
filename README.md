@@ -191,20 +191,28 @@ tried on 2026-12-08 and blocked by the sandbox egress proxy
 - `localtunnel` (npx) — hung 90s with no URL
 
 So the server here only listens on `http://localhost:3000`. To give
-Sameer's phone a URL, deploy it (free) on Render — `Dockerfile` and
-`render.yaml` are already in this folder:
+a phone a URL, deploy it (free) on SnapDeploy — no card needed:
 
 1. Push this folder to a GitHub repo (or connect the repo it lives in).
-2. In Render: **New → Web Service → pick the repo**. It picks up
-   `render.yaml` (Docker, free plan, health check `/health`).
-3. In Render's **Environment** tab set `BROWSER_MCP_KEY` to a long
-   random key (and `BROWSER_MCP_KEYS="alice=<key1>,bob=<key2>"` for
-   extra users). Never commit a key.
-4. Deploy. Render gives a URL like
-   `https://browser-mcp-xxxx.onrender.com` — the MCP endpoint is
-   `https://browser-mcp-xxxx.onrender.com/api/mcp`.
+2. In SnapDeploy: **Deploy from GitHub → pick the repo**. It picks up
+   the `Dockerfile` (port 3000, health check `/health`).
+3. In the container's **Environment** tab set `BROWSER_MCP_KEY` to a
+   long random key (and `BROWSER_MCP_KEYS="alice=<key1>,bob=<key2>"`
+   for extra users). Never commit a key.
+4. Deploy. SnapDeploy gives a URL like
+   `https://browser-mcp-xxxx.containers.snapdeploy.app` — the MCP
+   endpoint is `https://browser-mcp-xxxx.containers.snapdeploy.app/api/mcp`.
 5. Paste that URL + the key into Cybron Settings → Browser (or any MCP
    client) with the `x-agent-key` header.
+
+SnapDeploy free-plan notes: 512 MB RAM, 100 hours/month, 5 deploys
+per 12 hours, sleeps after ~15 min idle (first call after sleep
+takes ~20–30s while Chromium starts).
+
+Render is an alternative — `Dockerfile` and `render.yaml` are already
+in this folder (New → Web Service → pick the repo, same env vars) —
+but Render requires a card even on the free plan, so SnapDeploy is the
+card-free pick.
 
 Free-plan notes: 512 MB RAM, sleeps after 15 min idle (first call
 after sleep takes ~20–30s while Chromium starts), and the disk is
