@@ -43,6 +43,12 @@ Without it the server answers `401 unauthorized: set the x-agent-key
 header`. The key is never logged and never hard-coded — keep it in the
 environment only.
 
+If a client cannot set headers, the key can go in the URL instead:
+`http://localhost:3000/api/mcp?key=<your-key>`. Prefer the header when
+the client supports it — a key in a URL can end up in browser history,
+server logs, and shared links, and anyone with that link has full
+access to that user's browser.
+
 ## Tools (30)
 
 | Tool | What it does |
