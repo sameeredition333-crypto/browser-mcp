@@ -11,6 +11,10 @@
  *            accepted too, for clients that cannot set headers — prefer the
  *            header, since a key in a URL can end up in logs/history.
  *            The key is never logged and never hard-coded.
+ * Live page: GET /live?key=... shows the calling user's own browser live
+ *            and lets them drive it (tap to click, type, navigate) — so a
+ *            human can sign in to Google themselves; the login then stays
+ *            saved in their private profile. Same key gate as the MCP.
  *
  * Browser:   Playwright Chromium, headless by default, in a PERSISTENT
  *            context (./browser-profile): cookies / localStorage survive
@@ -44,8 +48,8 @@ const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR || join(process.cwd(), "screen
 const PROFILE_DIR = process.env.PROFILE_DIR || join(process.cwd(), "browser-profile");
 const RECORDING_DIR = process.env.RECORDING_DIR || join(process.cwd(), "recordings");
 // Total tools registered in createMcpServer() — keep in sync with the
-// tools below (15 original + 11 new + 3 challenge/human-help + 1 light mode = 30).
-const TOTAL_TOOLS = 30;
+// tools below (15 original + 11 new + 3 challenge/human-help + 1 light mode + 1 live_url = 31).
+const TOTAL_TOOLS = 31;
 
 // Egress proxy: this VM reaches the internet through hatch-egress-proxy
 // (HTTPS_PROXY / HTTP_PROXY env). Chromium does not read those vars itself,
@@ -164,6 +168,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
 const als = new AsyncLocalStorage();
 function getUserId() {
   return als.getStore()?.userId || "default";
+}
+// The calling user's own key and this server's public base URL, carried
+// per request so the live_url tool can hand the user their own private
+// takeover link. Never logged.
+function getApiKey() {
+  return als.getStore()?.apiKey || null;
+}
+function getBaseUrl() {
+  return als.getStore()?.baseUrl || null;
 }
 
 function parseUserKeys() {
@@ -397,7 +410,7 @@ function fail(message) {
 // second client. Browser state (browser/context/page) stays module-level
 // and is shared across sessions.
 function createMcpServer() {
-  const server = new McpServer({ name: "browser-mcp", version: "1.3.3" });
+  const server = new McpServer({ name: "browser-mcp", version: "1.4.0" });
 
 server.tool(
   "navigate",
@@ -999,6 +1012,23 @@ server.tool(
 );
 
 server.tool(
+  "live_url",
+  "Get YOUR OWN private link to see and drive your own browser live on your phone (takeover page). Give this link to the human owner so they can sign in themselves — e.g. sign in to Google once in this browser. The login is then saved in their private profile, so the agent can use 'Sign in with Google' on websites afterwards without the password. Only the holder of this key can open the link; never share it.",
+  {},
+  async () => {
+    try {
+      const key = getApiKey();
+      const base = getBaseUrl();
+      if (!key || !base) return fail("live_url needs the server's public URL: set PUBLIC_URL, or call through the hosted endpoint.");
+      return ok(JSON.stringify({
+        live_url: base + "/live?key=" + encodeURIComponent(key),
+        how_to_use: "Open the link on your phone. You see your own browser live: tap to click, type with the keyboard box, use the address bar to go to a site. Sign in to Google there yourself — your password never goes through chat, and the login stays saved in your private profile.",
+      }));
+    } catch (e) { return fail(e.message); }
+  }
+);
+
+server.tool(
   "wipe_user",
   "Wipe ONE user's saved data (their browser profile dir: cookies, localStorage, logins) without touching any other user. Only runs with confirm=true and an explicit user_id. The server operator can also delete a profile dir by hand.",
   {
@@ -1155,6 +1185,12 @@ app.use(express.json({ limit: "10mb" }));
 
 const transports = {};
 
+function publicBaseUrl(req) {
+  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/$/, "");
+  const proto = req.headers["x-forwarded-proto"] || (req.socket?.encrypted ? "https" : "http");
+  return proto + "://" + req.headers.host;
+}
+
 function requireKey(req, res, next) {
   // Header first; ?key= in the URL is accepted too, for clients that
   // cannot set headers. A key in a URL can end up in logs/history, so
@@ -1172,11 +1208,13 @@ function requireKey(req, res, next) {
   // acts on that user's own isolated browser/profile. Optional header
   // x-user-id is accepted only as a label check — the key decides the user.
   req.userId = userId;
+  req.apiKey = key;
+  req.baseUrl = publicBaseUrl(req);
   next();
 }
 
 app.post("/api/mcp", requireKey, async (req, res) => {
-  await als.run({ userId: req.userId }, async () => {
+  await als.run({ userId: req.userId, apiKey: req.apiKey, baseUrl: req.baseUrl }, async () => {
   const sessionId = req.headers["mcp-session-id"];
   let transport;
   if (sessionId && transports[sessionId]) {
@@ -1202,7 +1240,7 @@ app.post("/api/mcp", requireKey, async (req, res) => {
 });
 
 app.get("/api/mcp", requireKey, async (req, res) => {
-  await als.run({ userId: req.userId }, async () => {
+  await als.run({ userId: req.userId, apiKey: req.apiKey, baseUrl: req.baseUrl }, async () => {
   const sessionId = req.headers["mcp-session-id"];
   const transport = sessionId ? transports[sessionId] : null;
   if (!transport) return res.status(400).send("No valid session ID provided");
@@ -1211,11 +1249,129 @@ app.get("/api/mcp", requireKey, async (req, res) => {
 });
 
 app.delete("/api/mcp", requireKey, async (req, res) => {
-  await als.run({ userId: req.userId }, async () => {
+  await als.run({ userId: req.userId, apiKey: req.apiKey, baseUrl: req.baseUrl }, async () => {
   const sessionId = req.headers["mcp-session-id"];
   const transport = sessionId ? transports[sessionId] : null;
   if (!transport) return res.status(400).send("No valid session ID provided");
   await transport.handleRequest(req, res);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /live — take over your own browser from your phone.
+// A private page (same key gate as the MCP) that shows the calling user's
+// own browser live and lets them drive it: tap to click, type, go to a
+// URL. Built so a human can sign in to Google THEMSELVES — the password
+// never goes through chat or any agent — and the login then stays saved
+// in their own private profile, so the agent can use "Sign in with
+// Google" on websites afterwards. Each key sees only its own browser.
+// ---------------------------------------------------------------------------
+const LIVE_PAGE = "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+  + "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+  + "<title>Your browser — sign in here</title><style>"
+  + "body{margin:0;background:#0b0f14;color:#e8eef4;font-family:sans-serif;padding:10px}"
+  + "h1{font-size:17px;margin:4px 0 2px} p{font-size:13px;color:#9fb0c0;margin:4px 0 10px}"
+  + "#shot{width:100%;border:1px solid #26303c;border-radius:8px;display:block;background:#111}"
+  + "#url{font-size:12px;color:#7dd3fc;word-break:break-all;margin:6px 0}"
+  + ".row{display:flex;gap:6px;margin:8px 0} input{flex:1;padding:10px;border-radius:8px;border:1px solid #26303c;background:#131a22;color:#fff;font-size:15px}"
+  + "button{padding:10px 14px;border-radius:8px;border:0;background:#2563eb;color:#fff;font-size:15px}"
+  + "button.alt{background:#1f2937} .hint{font-size:12px;color:#8a9aa8}"
+  + "</style></head><body>"
+  + "<h1>Your browser — sign in here</h1>"
+  + "<p>This is YOUR browser running on the server. Tap the screen to click, type below, or go to a site. Sign in to Google here yourself — your login stays saved in your private profile, and only your key can open this page.</p>"
+  + "<img id='shot' alt='browser screen'>"
+  + "<div id='url'>…</div>"
+  + "<div class='row'><input id='addr' placeholder='Go to a website… e.g. https://accounts.google.com'><button onclick='go()'>Go</button></div>"
+  + "<div class='row'><input id='txt' placeholder='Type text here…'><button onclick='typeText()'>Type</button><button class='alt' onclick='pressKey(\"Enter\")'>Enter</button></div>"
+  + "<div class='row'><button class='alt' onclick='pressKey(\"Tab\")'>Tab</button><button class='alt' onclick='scrollBy(-500)'>Scroll up</button><button class='alt' onclick='scrollBy(500)'>Scroll down</button><button class='alt' onclick='refresh()'>Refresh</button></div>"
+  + "<div class='hint'>Tip: tap a field on the screen first, then type. After signing in to Google, close this page — the agent can now use your Google login on websites.</div>"
+  + "<script>"
+  + "var key = new URLSearchParams(location.search).get('key') || '';"
+  + "function api(path, body) { return fetch(path + '?key=' + encodeURIComponent(key), { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }); }"
+  + "function refresh() { var img = document.getElementById('shot'); img.src = '/live/shot?key=' + encodeURIComponent(key) + '&t=' + Date.now();"
+  + "  api('/live/state').then(function(r){ return r.json(); }).then(function(s){ document.getElementById('url').textContent = s.url || ''; }).catch(function(){}); }"
+  + "document.getElementById('shot').addEventListener('click', function(e) { var r = e.target.getBoundingClientRect(); var x = Math.round((e.clientX - r.left) * 1280 / r.width); var y = Math.round((e.clientY - r.top) * 800 / r.height); api('/live/click', { x: x, y: y }).then(function(){ setTimeout(refresh, 400); }); });"
+  + "function go() { var u = document.getElementById('addr').value.trim(); if (u) api('/live/navigate', { url: u }).then(function(){ setTimeout(refresh, 1200); }); }"
+  + "function typeText() { var t = document.getElementById('txt').value; if (t) api('/live/type', { text: t }).then(function(){ document.getElementById('txt').value = ''; setTimeout(refresh, 400); }); }"
+  + "function pressKey(k) { api('/live/key', { key: k }).then(function(){ setTimeout(refresh, 400); }); }"
+  + "function scrollBy(d) { api('/live/scroll', { deltaY: d }).then(function(){ setTimeout(refresh, 400); }); }"
+  + "refresh(); setInterval(refresh, 1500);"
+  + "</script></body></html>";
+
+function liveStore(req) {
+  return { userId: req.userId, apiKey: req.apiKey, baseUrl: req.baseUrl };
+}
+
+app.get("/live", requireKey, (req, res) => {
+  res.type("html").send(LIVE_PAGE);
+});
+
+app.get("/live/state", requireKey, async (req, res) => {
+  await als.run(liveStore(req), async () => {
+    try {
+      const p = await getPage();
+      res.json({ url: p.url(), title: await p.title(), width: 1280, height: 800 });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+});
+
+app.get("/live/shot", requireKey, async (req, res) => {
+  await als.run(liveStore(req), async () => {
+    try {
+      const p = await getPage();
+      const buf = await p.screenshot({ timeout: 30000 });
+      res.type("png").send(buf);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+});
+
+app.post("/live/click", requireKey, async (req, res) => {
+  await als.run(liveStore(req), async () => {
+    try {
+      const p = await getPage();
+      await p.mouse.click(Number(req.body.x) || 0, Number(req.body.y) || 0, { timeout: 15000 });
+      res.json({ clicked: { x: req.body.x, y: req.body.y }, url: p.url() });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+});
+
+app.post("/live/type", requireKey, async (req, res) => {
+  await als.run(liveStore(req), async () => {
+    try {
+      const p = await getPage();
+      await p.keyboard.type(String(req.body.text || ""), { timeout: 15000 });
+      res.json({ typed_chars: String(req.body.text || "").length, url: p.url() });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+});
+
+app.post("/live/key", requireKey, async (req, res) => {
+  await als.run(liveStore(req), async () => {
+    try {
+      const p = await getPage();
+      await p.keyboard.press(String(req.body.key || "Enter"), { timeout: 15000 });
+      res.json({ pressed: req.body.key, url: p.url() });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+});
+
+app.post("/live/navigate", requireKey, async (req, res) => {
+  await als.run(liveStore(req), async () => {
+    try {
+      const p = await getPage();
+      await p.goto(String(req.body.url), { waitUntil: "commit", timeout: 60000 });
+      res.json({ url: p.url(), title: await p.title() });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+});
+
+app.post("/live/scroll", requireKey, async (req, res) => {
+  await als.run(liveStore(req), async () => {
+    try {
+      const p = await getPage();
+      await p.mouse.wheel(0, Number(req.body.deltaY) || 500);
+      res.json({ scrolled: req.body.deltaY, url: p.url() });
+    } catch (e) { res.status(500).json({ error: e.message }); }
   });
 });
 
