@@ -183,6 +183,37 @@ Multi-user isolation is built in, not bolted on:
   caller's data; `wipe_user` wipes one named user. `user_sessions`
   lists who has a profile, with no keys or secrets.
 
+## Sign in with Google — Claude Connectors login (OAuth)
+
+Instead of a key, users can sign in with their Google account — the way
+Claude Connectors expect. Paste the MCP URL into Claude, tap the login,
+sign in with Google once, and Claude connects as that Google account.
+Each Google account becomes its own MCP user (profile dir = email), so
+nothing is shared between users.
+
+Server setup (operator, once):
+1. Google Cloud Console → APIs & Services → Credentials → Create
+   credentials → OAuth client ID → type **Web application**.
+2. Authorized redirect URI: `<server>/oauth/google/callback`
+   (e.g. `https://browser-mcp-xxxx.containers.snapdeploy.app/oauth/google/callback`).
+3. Set `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` in the
+   server env and restart/redeploy. The classic `x-agent-key` keeps
+   working alongside this.
+
+How it works: the server is an OAuth 2.1 authorization server
+(metadata at `/.well-known/oauth-protected-resource` and
+`/.well-known/oauth-authorization-server`, dynamic client registration
+at `/oauth/register`, `/oauth/authorize`, `/oauth/token`). Google is the
+identity provider (scopes: `openid email profile`). Bearer access
+tokens work on `/api/mcp` and on `/live` (`?token=...`) exactly like
+the key does. Refresh tokens and registered clients survive restarts
+(stored in `oauth-store.json` under the profile dir, mode 600).
+
+Note: this login identifies the user to the MCP and separates users.
+For the agent to press "Sign in with Google" on websites, the browser
+itself still needs its own sign-in — use the `/live` takeover page
+above for that (once per user, then the login persists).
+
 ## Sign in yourself — live browser takeover (`/live`)
 
 The agent can drive the browser, but some things only the human should
