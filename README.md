@@ -183,6 +183,26 @@ Multi-user isolation is built in, not bolted on:
   caller's data; `wipe_user` wipes one named user. `user_sessions`
   lists who has a profile, with no keys or secrets.
 
+## Sign in yourself — live browser takeover (`/live`)
+
+The agent can drive the browser, but some things only the human should
+do — above all, typing a Google password. So the server also serves a
+private takeover page:
+
+- Ask the agent for your link: the `live_url` tool returns it
+  (`<server>/live?key=<your-key>`). Only your key opens it.
+- Open it on your phone. You see your own browser live: tap to click,
+  type with the keyboard box, use the address bar to go to a site.
+- Sign in to Google there yourself — your password never goes through
+  chat or any agent. The login is then saved in your private profile,
+  so the agent can press "Sign in with Google" on websites afterwards
+  without asking again. Each user has their own link and profile.
+
+Endpoints behind the same key gate: `GET /live` (the page),
+`GET /live/state`, `GET /live/shot` (PNG), `POST /live/click`,
+`POST /live/type`, `POST /live/key`, `POST /live/navigate`,
+`POST /live/scroll`.
+
 ## Public URL — how to get one
 
 There is **no public URL from this VM**: every free tunnel route was
