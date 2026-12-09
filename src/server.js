@@ -6,7 +6,10 @@
  *
  * Transport: Streamable HTTP, like the Fo Video MCP.
  * Endpoint:  POST /api/mcp   (also GET for SSE stream, DELETE to close session)
- * Auth:      every request must carry `x-agent-key` matching BROWSER_MCP_KEY.
+ * Auth:      every request must carry `x-agent-key` matching BROWSER_MCP_KEY
+ *            (or BROWSER_MCP_KEYS for per-user keys). `?key=` in the URL is
+ *            accepted too, for clients that cannot set headers — prefer the
+ *            header, since a key in a URL can end up in logs/history.
  *            The key is never logged and never hard-coded.
  *
  * Browser:   Playwright Chromium, headless by default, in a PERSISTENT
@@ -394,7 +397,7 @@ function fail(message) {
 // second client. Browser state (browser/context/page) stays module-level
 // and is shared across sessions.
 function createMcpServer() {
-  const server = new McpServer({ name: "browser-mcp", version: "1.3.0" });
+  const server = new McpServer({ name: "browser-mcp", version: "1.3.3" });
 
 server.tool(
   "navigate",
@@ -1153,13 +1156,16 @@ app.use(express.json({ limit: "10mb" }));
 const transports = {};
 
 function requireKey(req, res, next) {
-  const key = req.header("x-agent-key");
+  // Header first; ?key= in the URL is accepted too, for clients that
+  // cannot set headers. A key in a URL can end up in logs/history, so
+  // prefer the header when the client supports it.
+  const key = req.header("x-agent-key") || req.query.key;
   const userId = key ? userIdFromKey(key) : null;
   if (!key || !userId) {
     return res.status(401).json({
       jsonrpc: "2.0",
       id: null,
-      error: { code: -32001, message: "unauthorized: set the x-agent-key header" },
+      error: { code: -32001, message: "unauthorized: set the x-agent-key header or ?key= in the URL" },
     });
   }
   // Carry the calling user's id through this request so every tool call
