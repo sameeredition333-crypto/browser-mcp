@@ -15,6 +15,17 @@
  *            and lets them drive it (tap to click, type, navigate) — so a
  *            human can sign in to Google themselves; the login then stays
  *            saved in their private profile. Same key gate as the MCP.
+ * OAuth login: Claude Connectors can sign in with Google instead of a key.
+ *            The server is an OAuth 2.1 authorization server (metadata at
+ *            /.well-known/oauth-protected-resource and
+ *            /.well-known/oauth-authorization-server, dynamic client
+ *            registration at /oauth/register, /oauth/authorize,
+ *            /oauth/token). Google is the identity provider — set
+ *            GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET (Google
+ *            Cloud Console, web application, redirect URI
+ *            <server>/oauth/google/callback). Each Google account becomes
+ *            its own MCP user (profile dir = email). Bearer access tokens
+ *            work on /api/mcp and /live (?token=...) like the key does.
  *
  * Browser:   Playwright Chromium, headless by default, in a PERSISTENT
  *            context (./browser-profile): cookies / localStorage survive
@@ -30,9 +41,9 @@
 import express from "express";
 import net from "node:net";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { mkdir, writeFile, rm, stat, readdir } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -174,6 +185,9 @@ function getUserId() {
 // takeover link. Never logged.
 function getApiKey() {
   return als.getStore()?.apiKey || null;
+}
+function getBearerToken() {
+  return als.getStore()?.bearerToken || null;
 }
 function getBaseUrl() {
   return als.getStore()?.baseUrl || null;
@@ -410,7 +424,7 @@ function fail(message) {
 // second client. Browser state (browser/context/page) stays module-level
 // and is shared across sessions.
 function createMcpServer() {
-  const server = new McpServer({ name: "browser-mcp", version: "1.4.0" });
+  const server = new McpServer({ name: "browser-mcp", version: "1.5.0" });
 
 server.tool(
   "navigate",
@@ -998,12 +1012,15 @@ server.tool(
         });
       }
       // Also list profile dirs on disk for users not currently loaded.
+      // Only directories count — files like oauth-store.json are not users.
       try {
         const dirs = await readdir(PROFILE_DIR);
         for (const d of dirs) {
-          if (!list.some((u) => u.user_id === d)) {
-            list.push({ user_id: d, profile_dir: join(PROFILE_DIR, d), url: null, recording: false, on_disk_only: true });
-          }
+          if (list.some((u) => u.user_id === d)) continue;
+          try {
+            if (!(await stat(join(PROFILE_DIR, d))).isDirectory()) continue;
+          } catch { continue; }
+          list.push({ user_id: d, profile_dir: join(PROFILE_DIR, d), url: null, recording: false, on_disk_only: true });
         }
       } catch {}
       return ok(JSON.stringify({ users: list, note: "Each user has a separate profile dir and browser context; no cookies or storage is shared." }));
@@ -1018,10 +1035,14 @@ server.tool(
   async () => {
     try {
       const key = getApiKey();
+      const bearer = getBearerToken();
       const base = getBaseUrl();
-      if (!key || !base) return fail("live_url needs the server's public URL: set PUBLIC_URL, or call through the hosted endpoint.");
+      if (!base || (!key && !bearer)) return fail("live_url needs the server's public URL: set PUBLIC_URL, or call through the hosted endpoint.");
+      const link = bearer
+        ? base + "/live?token=" + encodeURIComponent(bearer)
+        : base + "/live?key=" + encodeURIComponent(key);
       return ok(JSON.stringify({
-        live_url: base + "/live?key=" + encodeURIComponent(key),
+        live_url: link,
         how_to_use: "Open the link on your phone. You see your own browser live: tap to click, type with the keyboard box, use the address bar to go to a site. Sign in to Google there yourself — your password never goes through chat, and the login stays saved in your private profile.",
       }));
     } catch (e) { return fail(e.message); }
@@ -1191,13 +1212,92 @@ function publicBaseUrl(req) {
   return proto + "://" + req.headers.host;
 }
 
-function requireKey(req, res, next) {
-  // Header first; ?key= in the URL is accepted too, for clients that
-  // cannot set headers. A key in a URL can end up in logs/history, so
-  // prefer the header when the client supports it.
+// ---------------------------------------------------------------------------
+// OAuth 2.1 login for MCP clients (Claude Connectors): "Sign in with Google".
+//
+// Flow: the client pastes the MCP URL into Claude, Claude discovers OAuth
+// from the 401 + metadata below, the user signs in with Google once, and
+// Claude gets tokens bound to that Google account. Each Google account
+// becomes its own MCP user (profile dir = sanitized email), so users are
+// fully separate. The classic x-agent-key still works alongside this.
+//
+// Google is the identity provider: the server needs GOOGLE_OAUTH_CLIENT_ID
+// and GOOGLE_OAUTH_CLIENT_SECRET in env (Google Cloud Console, OAuth client
+// ID, type "Web application", redirect URI <server>/oauth/google/callback).
+// Google endpoint URLs can be overridden for tests via GOOGLE_OAUTH_*_URL.
+// Tokens are never logged. Refresh-token records and registered clients are
+// persisted to PROFILE_DIR/oauth-store.json (mode 600) so a restart does
+// not force everyone to sign in again; auth codes and access tokens live
+// in memory only (short-lived).
+// ---------------------------------------------------------------------------
+const GOOGLE_AUTH_URL = process.env.GOOGLE_OAUTH_AUTH_URL || "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_TOKEN_URL = process.env.GOOGLE_OAUTH_TOKEN_URL || "https://oauth2.googleapis.com/token";
+const GOOGLE_USERINFO_URL = process.env.GOOGLE_OAUTH_USERINFO_URL || "https://openidconnect.googleapis.com/v1/userinfo";
+const GOOGLE_SCOPES = "openid email profile";
+const OAUTH_STORE_FILE = join(PROFILE_DIR, "oauth-store.json");
+
+const b64url = (buf) => Buffer.from(buf).toString("base64url");
+const newToken = (bytes = 32) => b64url(randomBytes(bytes));
+const s256 = (verifier) => b64url(createHash("sha256").update(verifier).digest());
+
+// In-memory, short-lived: auth codes and access tokens.
+const oauthCodes = new Map(); // code -> {client_id, redirect_uri, code_challenge, code_challenge_method, userId, scope, expiresAt}
+const accessTokens = new Map(); // token -> {userId, client_id, scope, expiresAt}
+const pendingGoogle = new Map(); // google state -> {client_id, redirect_uri, scope, code_challenge, code_challenge_method, state, createdAt}
+// Persisted across restarts: registered OAuth clients, MCP refresh tokens,
+// and each user's Google refresh token (for future Google API tools).
+let oauthStore = { clients: {}, refreshTokens: {}, googleRefresh: {} };
+try {
+  const raw = readFileSync(OAUTH_STORE_FILE, "utf8");
+  const parsed = JSON.parse(raw);
+  if (parsed && typeof parsed === "object") oauthStore = { clients: parsed.clients || {}, refreshTokens: parsed.refreshTokens || {}, googleRefresh: parsed.googleRefresh || {} };
+} catch {}
+function saveOauthStore() {
+  try {
+    mkdirSync(PROFILE_DIR, { recursive: true });
+    const tmp = OAUTH_STORE_FILE + ".tmp";
+    writeFileSync(tmp, JSON.stringify(oauthStore), { mode: 0o600 });
+    renameSync(tmp, OAUTH_STORE_FILE);
+  } catch {}
+}
+function issueAccessToken(userId, client_id, scope) {
+  const token = "mcp_" + newToken();
+  accessTokens.set(token, { userId, client_id, scope, expiresAt: Date.now() + 3600_000 });
+  return token;
+}
+function issueRefreshToken(userId, client_id, scope) {
+  const token = "mcpref_" + newToken();
+  oauthStore.refreshTokens[token] = { userId, client_id, scope, createdAt: Date.now() };
+  saveOauthStore();
+  return token;
+}
+
+// Resolve who is calling: a valid Bearer access token (Google login),
+// an x-agent-key / ?key=, or ?token=<access token> (for the /live page).
+function resolveAuth(req) {
+  const h = req.header("authorization") || "";
+  if (h.startsWith("Bearer ")) {
+    const rec = accessTokens.get(h.slice(7).trim());
+    if (rec && rec.expiresAt > Date.now()) return { userId: rec.userId, bearerToken: h.slice(7).trim() };
+  }
   const key = req.header("x-agent-key") || req.query.key;
-  const userId = key ? userIdFromKey(key) : null;
-  if (!key || !userId) {
+  if (typeof key === "string" && key) {
+    const userId = userIdFromKey(key);
+    if (userId) return { userId, apiKey: key };
+  }
+  const qt = req.query.token;
+  if (typeof qt === "string" && qt) {
+    const rec = accessTokens.get(qt);
+    if (rec && rec.expiresAt > Date.now()) return { userId: rec.userId, bearerToken: qt };
+  }
+  return null;
+}
+
+function requireKey(req, res, next) {
+  const auth = resolveAuth(req);
+  if (!auth) {
+    // Tell OAuth clients (Claude) where to log in, per RFC 9728 / MCP spec.
+    res.set("WWW-Authenticate", `Bearer resource_metadata="${publicBaseUrl(req)}/.well-known/oauth-protected-resource"`);
     return res.status(401).json({
       jsonrpc: "2.0",
       id: null,
@@ -1205,16 +1305,174 @@ function requireKey(req, res, next) {
     });
   }
   // Carry the calling user's id through this request so every tool call
-  // acts on that user's own isolated browser/profile. Optional header
-  // x-user-id is accepted only as a label check — the key decides the user.
-  req.userId = userId;
-  req.apiKey = key;
+  // acts on that user's own isolated browser/profile. The key decides the
+  // user for key auth; the Google account decides it for Bearer auth.
+  req.userId = auth.userId;
+  req.apiKey = auth.apiKey || null;
+  req.bearerToken = auth.bearerToken || null;
   req.baseUrl = publicBaseUrl(req);
   next();
 }
 
+// OAuth discovery + endpoints (public; the authorize/token calls carry
+// their own checks). Mounted before the MCP routes below.
+function oauthMeta(req) {
+  const base = publicBaseUrl(req);
+  return {
+    issuer: base,
+    authorization_endpoint: base + "/oauth/authorize",
+    token_endpoint: base + "/oauth/token",
+    registration_endpoint: base + "/oauth/register",
+    response_types_supported: ["code"],
+    grant_types_supported: ["authorization_code", "refresh_token"],
+    code_challenge_methods_supported: ["S256", "plain"],
+    scopes_supported: GOOGLE_SCOPES.split(" "),
+  };
+}
+app.get("/.well-known/oauth-protected-resource", (req, res) => {
+  const base = publicBaseUrl(req);
+  res.json({ resource: base + "/api/mcp", authorization_servers: [base], bearer_methods_supported: ["header"] });
+});
+app.get("/.well-known/oauth-authorization-server", (req, res) => res.json(oauthMeta(req)));
+
+app.post("/oauth/register", (req, res) => {
+  const redirect_uris = Array.isArray(req.body?.redirect_uris) ? req.body.redirect_uris.filter((u) => typeof u === "string") : [];
+  const client_id = "mcpcli_" + newToken(16);
+  oauthStore.clients[client_id] = { redirect_uris, client_name: req.body?.client_name || null, createdAt: Date.now() };
+  saveOauthStore();
+  res.status(201).json({
+    client_id,
+    client_id_issued_at: Math.floor(Date.now() / 1000),
+    redirect_uris,
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+  });
+});
+
+app.get("/oauth/authorize", (req, res) => {
+  const { response_type, client_id, redirect_uri, scope, state, code_challenge, code_challenge_method } = req.query;
+  const client = oauthStore.clients[client_id];
+  if (response_type !== "code" || !client) {
+    return res.status(400).send("OAuth: unknown client or bad response_type. Re-add the connector in Claude so it registers again.");
+  }
+  if (redirect_uri && client.redirect_uris.length && !client.redirect_uris.includes(redirect_uri)) {
+    return res.status(400).send("OAuth: redirect_uri does not match the registered one.");
+  }
+  if (!process.env.GOOGLE_OAUTH_CLIENT_ID || !process.env.GOOGLE_OAUTH_CLIENT_SECRET) {
+    return res.status(500).send("Google sign-in is not set up on this server yet: the operator must set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET (Google Cloud Console, OAuth client ID, web application) and restart.");
+  }
+  const googleState = newToken(16);
+  pendingGoogle.set(googleState, {
+    client_id, redirect_uri, scope: typeof scope === "string" ? scope : GOOGLE_SCOPES,
+    code_challenge, code_challenge_method: code_challenge_method || "plain",
+    state: typeof state === "string" ? state : null, createdAt: Date.now(),
+  });
+  const base = publicBaseUrl(req);
+  const authUrl = GOOGLE_AUTH_URL + "?" + new URLSearchParams({
+    client_id: process.env.GOOGLE_OAUTH_CLIENT_ID,
+    redirect_uri: base + "/oauth/google/callback",
+    response_type: "code",
+    scope: GOOGLE_SCOPES,
+    access_type: "offline",
+    prompt: "select_account",
+    state: googleState,
+  }).toString();
+  res.type("html").send("<!DOCTYPE html><html><head><meta charset='utf-8'>"
+    + "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+    + "<title>Sign in with Google</title><style>"
+    + "body{margin:0;background:#0b0f14;color:#e8eef4;font-family:sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:20px}"
+    + ".card{max-width:420px;text-align:center} h1{font-size:20px} p{color:#9fb0c0;font-size:14px;line-height:1.5}"
+    + "a{display:inline-block;background:#fff;color:#111;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:600;margin-top:10px}"
+    + "</style></head><body><div class='card'><h1>Sign in to Browser MCP</h1>"
+    + "<p>Sign in with your Google account to connect this MCP server. Each Google account gets its own private browser and logins — nothing is shared with other users.</p>"
+    + "<a href='" + authUrl.replace(/'/g, "%27") + "'>Sign in with Google</a>"
+    + "<p>Your Google password stays with Google. This server only receives your email address and a login token.</p>"
+    + "</div></body></html>");
+});
+
+app.get("/oauth/google/callback", async (req, res) => {
+  const { code, state, error } = req.query;
+  const pending = pendingGoogle.get(state);
+  if (error) {
+    if (pending) {
+      pendingGoogle.delete(state);
+      return res.redirect(pending.redirect_uri + (pending.redirect_uri.includes("?") ? "&" : "?") + new URLSearchParams({ error: "access_denied", state: pending.state || "" }).toString());
+    }
+    return res.status(400).send("Google sign-in failed: " + error);
+  }
+  if (!pending || !code) return res.status(400).send("Google sign-in failed: unknown or expired login attempt. Start again from Claude.");
+  pendingGoogle.delete(state);
+  try {
+    const base = publicBaseUrl(req);
+    const tokRes = await fetch(GOOGLE_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code: String(code),
+        client_id: process.env.GOOGLE_OAUTH_CLIENT_ID,
+        client_secret: process.env.GOOGLE_OAUTH_CLIENT_SECRET,
+        redirect_uri: base + "/oauth/google/callback",
+        grant_type: "authorization_code",
+      }).toString(),
+    });
+    const tok = await tokRes.json();
+    if (!tokRes.ok || !tok.access_token) throw new Error("Google rejected the code: " + (tok.error_description || tok.error || tokRes.status));
+    const meRes = await fetch(GOOGLE_USERINFO_URL, { headers: { Authorization: "Bearer " + tok.access_token } });
+    const me = await meRes.json();
+    if (!meRes.ok || !me.email) throw new Error("Google did not return an email address.");
+    const userId = safeUserId(me.email);
+    if (tok.refresh_token) {
+      oauthStore.googleRefresh[userId] = { refresh_token: tok.refresh_token, scope: tok.scope || GOOGLE_SCOPES, email: me.email, updatedAt: Date.now() };
+      saveOauthStore();
+    }
+    const mcpCode = "mcpcode_" + newToken();
+    oauthCodes.set(mcpCode, {
+      client_id: pending.client_id, redirect_uri: pending.redirect_uri,
+      code_challenge: pending.code_challenge, code_challenge_method: pending.code_challenge_method,
+      userId, scope: pending.scope, expiresAt: Date.now() + 600_000,
+    });
+    const q = new URLSearchParams({ code: mcpCode });
+    if (pending.state) q.set("state", pending.state);
+    res.redirect(pending.redirect_uri + (pending.redirect_uri.includes("?") ? "&" : "?") + q.toString());
+  } catch (e) {
+    res.status(500).send("Google sign-in failed: " + e.message + " Start again from Claude.");
+  }
+});
+
+app.post("/oauth/token", (req, res) => {
+  const grant = req.body?.grant_type;
+  const fail = (code, desc) => res.status(400).json({ error: code, error_description: desc });
+  if (grant === "authorization_code") {
+    const { code, code_verifier, client_id, redirect_uri } = req.body || {};
+    const rec = oauthCodes.get(code);
+    if (!rec || rec.expiresAt < Date.now()) return fail("invalid_grant", "Code expired or unknown. Sign in again.");
+    if (rec.client_id !== client_id) return fail("invalid_client", "Unknown client.");
+    if (rec.redirect_uri !== redirect_uri) return fail("invalid_grant", "redirect_uri mismatch.");
+    if (rec.code_challenge) {
+      const ok = rec.code_challenge_method === "S256"
+        ? code_verifier && s256(code_verifier) === rec.code_challenge
+        : code_verifier === rec.code_challenge;
+      if (!ok) return fail("invalid_grant", "PKCE code_verifier does not match.");
+    }
+    oauthCodes.delete(code);
+    const access_token = issueAccessToken(rec.userId, client_id, rec.scope);
+    const refresh_token = issueRefreshToken(rec.userId, client_id, rec.scope);
+    return res.json({ access_token, token_type: "Bearer", expires_in: 3600, refresh_token, scope: rec.scope });
+  }
+  if (grant === "refresh_token") {
+    const { refresh_token, client_id } = req.body || {};
+    const rec = oauthStore.refreshTokens[refresh_token];
+    if (!rec) return fail("invalid_grant", "Unknown refresh token. Sign in again.");
+    if (client_id && rec.client_id !== client_id) return fail("invalid_client", "Unknown client.");
+    const access_token = issueAccessToken(rec.userId, rec.client_id, rec.scope);
+    return res.json({ access_token, token_type: "Bearer", expires_in: 3600, scope: rec.scope });
+  }
+  return fail("unsupported_grant_type", "Only authorization_code and refresh_token are supported.");
+});
+
 app.post("/api/mcp", requireKey, async (req, res) => {
-  await als.run({ userId: req.userId, apiKey: req.apiKey, baseUrl: req.baseUrl }, async () => {
+  await als.run({ userId: req.userId, apiKey: req.apiKey, bearerToken: req.bearerToken, baseUrl: req.baseUrl }, async () => {
   const sessionId = req.headers["mcp-session-id"];
   let transport;
   if (sessionId && transports[sessionId]) {
@@ -1240,7 +1498,7 @@ app.post("/api/mcp", requireKey, async (req, res) => {
 });
 
 app.get("/api/mcp", requireKey, async (req, res) => {
-  await als.run({ userId: req.userId, apiKey: req.apiKey, baseUrl: req.baseUrl }, async () => {
+  await als.run({ userId: req.userId, apiKey: req.apiKey, bearerToken: req.bearerToken, baseUrl: req.baseUrl }, async () => {
   const sessionId = req.headers["mcp-session-id"];
   const transport = sessionId ? transports[sessionId] : null;
   if (!transport) return res.status(400).send("No valid session ID provided");
@@ -1249,7 +1507,7 @@ app.get("/api/mcp", requireKey, async (req, res) => {
 });
 
 app.delete("/api/mcp", requireKey, async (req, res) => {
-  await als.run({ userId: req.userId, apiKey: req.apiKey, baseUrl: req.baseUrl }, async () => {
+  await als.run({ userId: req.userId, apiKey: req.apiKey, bearerToken: req.bearerToken, baseUrl: req.baseUrl }, async () => {
   const sessionId = req.headers["mcp-session-id"];
   const transport = sessionId ? transports[sessionId] : null;
   if (!transport) return res.status(400).send("No valid session ID provided");
@@ -1286,9 +1544,9 @@ const LIVE_PAGE = "<!DOCTYPE html><html><head><meta charset='utf-8'>"
   + "<div class='row'><button class='alt' onclick='pressKey(\"Tab\")'>Tab</button><button class='alt' onclick='scrollBy(-500)'>Scroll up</button><button class='alt' onclick='scrollBy(500)'>Scroll down</button><button class='alt' onclick='refresh()'>Refresh</button></div>"
   + "<div class='hint'>Tip: tap a field on the screen first, then type. After signing in to Google, close this page — the agent can now use your Google login on websites.</div>"
   + "<script>"
-  + "var key = new URLSearchParams(location.search).get('key') || '';"
-  + "function api(path, body) { return fetch(path + '?key=' + encodeURIComponent(key), { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }); }"
-  + "function refresh() { var img = document.getElementById('shot'); img.src = '/live/shot?key=' + encodeURIComponent(key) + '&t=' + Date.now();"
+  + "var q = location.search || '';"
+  + "function api(path, body) { return fetch(path + q, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }); }"
+  + "function refresh() { var img = document.getElementById('shot'); img.src = '/live/shot' + q + (q ? '&t=' : '?t=') + Date.now();"
   + "  api('/live/state').then(function(r){ return r.json(); }).then(function(s){ document.getElementById('url').textContent = s.url || ''; }).catch(function(){}); }"
   + "document.getElementById('shot').addEventListener('click', function(e) { var r = e.target.getBoundingClientRect(); var x = Math.round((e.clientX - r.left) * 1280 / r.width); var y = Math.round((e.clientY - r.top) * 800 / r.height); api('/live/click', { x: x, y: y }).then(function(){ setTimeout(refresh, 400); }); });"
   + "function go() { var u = document.getElementById('addr').value.trim(); if (u) api('/live/navigate', { url: u }).then(function(){ setTimeout(refresh, 1200); }); }"
@@ -1299,7 +1557,7 @@ const LIVE_PAGE = "<!DOCTYPE html><html><head><meta charset='utf-8'>"
   + "</script></body></html>";
 
 function liveStore(req) {
-  return { userId: req.userId, apiKey: req.apiKey, baseUrl: req.baseUrl };
+  return { userId: req.userId, apiKey: req.apiKey, bearerToken: req.bearerToken, baseUrl: req.baseUrl };
 }
 
 app.get("/live", requireKey, (req, res) => {
