@@ -71,7 +71,7 @@ server.stderr.on("data", (d) => process.stderr.write(d));
 try {
   for (let i = 0; i < 30; i++) { try { const r = await fetch(`http://localhost:${PORT}/health`); if (r.ok) break; } catch {} await new Promise((r) => setTimeout(r, 500)); }
   const h = await fetch(`http://localhost:${PORT}/health`).then((r) => r.json());
-  check("health reports 30 tools", h.ok === true && h.tools === 30, JSON.stringify(h));
+  check("health reports 31 tools", h.ok === true && h.tools === 31, JSON.stringify(h));
 
   const me = new Client(DEFAULT_KEY);
   await me.init();
